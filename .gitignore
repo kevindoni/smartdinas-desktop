@@ -1,0 +1,23 @@
+node_modules/
+dist/
+release/
+.env
+*.log
+
+# Bytecode compiled files
+electron/**/*.jsc
+core/**/*.jsc
+
+# Repo encryption key (NEVER commit)
+smartdinas-crypto-key.txt
+
+# runtime database and exports
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+/data/
+cloudflare/.wrangler/
+cloudflare/.dev.vars
+cloudflare/node_modules/

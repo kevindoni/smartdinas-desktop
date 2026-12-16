@@ -1,0 +1,223 @@
+# Continuous integration for Smart Dinas Desktop.
+#
+# Three jobs, in the order a failure should be caught:
+#   verify  — decrypts source, builds the renderer, and runs every unit test;
+#   package — decrypts source, compiles .jsc bytecode, and builds the Windows installer;
+#   release — only on a tag, publishes the installer to a GitHub Release.
+#
+# The installer is built on windows-latest on purpose: the app ships a native module
+# (better-sqlite3-multiple-ciphers) that must be compiled for Electron's ABI on the target
+# platform, and the NSIS target is Windows-only. Building it on Linux would produce a file
+# that installs but cannot load its database.
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+# A new push to the same branch cancels the previous run: only the latest commit matters.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Build and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Decrypt source
+        shell: bash
+        env:
+          CRYPTO_KEY_VAL: ${{ secrets.CRYPTO_KEY }}
+        run: |
+          if [ -z "$CRYPTO_KEY_VAL" ]; then
+            echo "ERROR: CRYPTO_KEY secret is not configured" >&2
+            exit 1
+          fi
+          git config --local filter.crypto.clean "openssl aes-256-cbc -pbkdf2 -salt -pass env:CRYPTO_KEY_VAL"
+          git config --local filter.crypto.smudge "openssl aes-256-cbc -pbkdf2 -d -pass env:CRYPTO_KEY_VAL"
+          git config --local filter.crypto.required true
+          rm -f .git/index
+          git reset --hard HEAD
+
+          # Fallback for any file still encrypted
+          find . -not -path './.git/*' -type f | while read -r f; do
+            if head -c 8 "$f" 2>/dev/null | grep -q 'Salted__'; then
+              openssl aes-256-cbc -pbkdf2 -d -pass env:CRYPTO_KEY_VAL -in "$f" -out "$f.tmp" && mv "$f.tmp" "$f"
+            fi
+          done
+
+          grep -q '"smartdinas-desktop"' package.json
+          if head -c 8 electron/main.js | grep -q 'Salted__'; then
+            echo "ERROR: electron/main.js still encrypted" >&2
+            exit 1
+          fi
+          head -c 8 build/icon.png | od -An -tx1 | grep -qi "89 50 4e 47"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Rebuild the native module for Electron
+        # The services and tests run under Electron's Node, so the SQLite module has to be
+        # the Electron build, not the plain-Node one npm install leaves behind.
+        run: npm run rebuild:native
+
+      - name: Build the renderer
+        run: npm run build
+
+      - name: Run the unit tests
+        # Electron needs a display even in headless Node mode; xvfb gives it one. Without
+        # it the process exits before a single test runs.
+        run: xvfb-run --auto-servernum npm test
+
+  package:
+    name: Package the Windows installer
+    needs: verify
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Decrypt source
+        shell: bash
+        env:
+          CRYPTO_KEY_VAL: ${{ secrets.CRYPTO_KEY }}
+        run: |
+          if [ -z "$CRYPTO_KEY_VAL" ]; then
+            echo "ERROR: CRYPTO_KEY secret is not configured" >&2
+            exit 1
+          fi
+          git config --local filter.crypto.clean "openssl aes-256-cbc -pbkdf2 -salt -pass env:CRYPTO_KEY_VAL"
+          git config --local filter.crypto.smudge "openssl aes-256-cbc -pbkdf2 -d -pass env:CRYPTO_KEY_VAL"
+          git config --local filter.crypto.required true
+          rm -f .git/index
+          git reset --hard HEAD
+
+          # Fallback for any file still encrypted
+          find . -not -path './.git/*' -type f | while read -r f; do
+            if head -c 8 "$f" 2>/dev/null | grep -q 'Salted__'; then
+              openssl aes-256-cbc -pbkdf2 -d -pass env:CRYPTO_KEY_VAL -in "$f" -out "$f.tmp" && mv "$f.tmp" "$f"
+            fi
+          done
+
+          grep -q '"smartdinas-desktop"' package.json
+          if head -c 8 electron/main.js | grep -q 'Salted__'; then
+            echo "ERROR: electron/main.js still encrypted" >&2
+            exit 1
+          fi
+          head -c 8 build/icon.png | od -An -tx1 | grep -qi "89 50 4e 47"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build the renderer
+        # `electron-builder` does not build the renderer itself, so the Vite step runs first.
+        run: npm run build
+
+      - name: Compile bytecode (.jsc)
+        run: npm run compile:jsc
+
+      - name: Build the installer
+        # electron-builder rebuilds the native module for the packaged Electron itself, so
+        # no separate rebuild step is needed here.
+        #
+        # `--publish never` matters: without it electron-builder tries to publish a release
+        # itself and fails when no GH_TOKEN is present. Publishing is the `release` job's
+        # job, and it runs once, from the artifact.
+        run: npx electron-builder --publish never
+        env:
+          # No code-signing certificate is configured. Stated explicitly so a future reader
+          # does not wonder whether signing was silently skipped.
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+
+      - name: Verify packaged app.asar bytecode
+        shell: bash
+        run: |
+          node -e "
+            const fs = require('fs');
+            const buf = fs.readFileSync('release/win-unpacked/resources/app.asar');
+            const len = buf.readUInt32LE(12);
+            const header = JSON.parse(buf.subarray(16, 16 + len).toString('utf8'));
+            const has = (p) => {
+              let node = header;
+              for (const part of p.split('/')) {
+                if (!node || !node.files || !node.files[part]) return false;
+                node = node.files[part];
+              }
+              return true;
+            };
+            if (!has('electron/main-loader.js')) throw new Error('Missing electron/main-loader.js');
+            if (!has('electron/preload.js')) throw new Error('Missing electron/preload.js');
+            if (!has('electron/main.jsc')) throw new Error('Missing electron/main.jsc');
+            if (!has('electron/ipc/index.jsc')) throw new Error('Missing electron/ipc/index.jsc');
+            if (!has('core/db.jsc')) throw new Error('Missing core/db.jsc');
+            if (has('electron/main.js')) throw new Error('Plaintext electron/main.js leaked into app.asar');
+            if (has('electron/ipc/index.js')) throw new Error('Plaintext electron/ipc/index.js leaked into app.asar');
+            if (has('core/db.js')) throw new Error('Plaintext core/db.js leaked into app.asar');
+            console.log('app.asar bytecode verification passed.');
+          "
+
+      - name: Upload the installer and its update metadata
+        # Everything electron-updater needs, not just the .exe: the block map lets an
+        # update download only the changed bytes, and latest.yml tells the app which
+        # version exists and what its hash is. Publishing the installer alone made the
+        # release look complete while auto-update had nothing to read.
+        uses: actions/upload-artifact@v4
+        with:
+          name: smart-dinas-release
+          path: |
+            release/*.exe
+            release/*.blockmap
+            release/latest*.yml
+            release/beta*.yml
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Publish the release
+    needs: package
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: smart-dinas-release
+          path: dist-artifacts
+
+      - name: Publish
+        # The tag supplies the version, so the release always matches what was built from
+        # that commit. `gh` is preinstalled on GitHub-hosted runners.
+        #
+        # The .exe, its .blockmap and latest.yml all belong to the release: an app that
+        # checks for updates reads latest.yml first, then downloads the file it names.
+        # A release with only the .exe would install fine and never update.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -la dist-artifacts
+          gh release create "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "Smart Dinas ${GITHUB_REF_NAME}" \
+            --notes "Installer untuk ${GITHUB_REF_NAME}, dibangun otomatis dari commit ${GITHUB_SHA}." \
+            dist-artifacts/*.exe dist-artifacts/*.blockmap dist-artifacts/latest*.yml

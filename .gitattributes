@@ -1,0 +1,25 @@
+# Encrypt ALL files with AES-256 (git clean/smudge filter)
+* filter=crypto -text
+
+# Exceptions: keep these readable in public repo
+/.gitattributes -filter text eol=lf
+/.gitignore -filter text eol=lf
+/README.md -filter text eol=lf
+/LICENSE -filter text eol=lf
+/CHANGELOG.md -filter text eol=lf
+/scripts/decrypt-setup.sh -filter text eol=lf
+/.github/* -filter text eol=lf
+/.github/**/* -filter text eol=lf
+/.github/workflows/* -filter text eol=lf
+
+# Binary assets — never encrypt
+*.png -filter binary
+*.jpg -filter binary
+*.jpeg -filter binary
+*.gif -filter binary
+*.ico -filter binary
+*.svg -filter binary
+*.pdf -filter binary
+*.db -filter binary
+*.exe -filter binary
+*.node -filter binary
